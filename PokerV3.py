@@ -6,6 +6,12 @@ from Cards import *
 import random
 from collections import Counter
 from itertools import combinations
+import numpy as np
+
+# Discrete action space shared by the engine and the agents
+FOLD, CHECK_CALL, RAISE_HALF, RAISE_POT, ALL_IN = 0, 1, 2, 3, 4
+N_ACTIONS = 5
+RAISE_FRACTIONS = {RAISE_HALF: 0.5, RAISE_POT: 1.0, ALL_IN: None}
 
 class Player(object):
     def __init__ (self, name, chipcount):
@@ -69,6 +75,7 @@ class PokerGame(object):
         self.deck = baseDeck.copy()
         self.river = []
         self.pot = 0
+        self.minRaise = bigBlind
 
     def newHand(self):
         self.pot = 0
@@ -248,6 +255,17 @@ class PokerGame(object):
         self.pot += amount
         if player.chipcount == 0:
             player.all_in = True
+
+    def LegalActions(self, player, currentBet):
+        legal = [CHECK_CALL]
+        toCall = currentBet - player.bet_this_round
+        if toCall > 0:
+            legal.append(FOLD)
+        if player.chipcount > toCall:
+            legal.append(RAISE_HALF); legal.append(RAISE_POT); legal.append(ALL_IN)
+        return legal
+
+
 
 
 #Functions the execute the game

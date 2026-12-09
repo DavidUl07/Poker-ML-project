@@ -265,6 +265,18 @@ class PokerGame(object):
             legal.append(RAISE_HALF); legal.append(RAISE_POT); legal.append(ALL_IN)
         return legal
 
+    def RaiseTarget(self, player, currentBet, action):
+        toCall = currentBet - player.bet_this_round
+        if action == ALL_IN:
+            totalBet = player.bet_this_round + player.chipcount
+        elif action == RAISE_HALF:
+            totalBet = min(max(int((toCall + self.pot) / 2) + currentBet, currentBet + self.minRaise), player.bet_this_round + player.chipcount)
+        elif action == RAISE_POT:
+            totalBet = min(max(currentBet + toCall + self.pot, currentBet + self.minRaise), player.bet_this_round + player.chipcount)
+        else:
+            raise ValueError(f'RaiseTarget called with non-raise action {action}')
+        return totalBet
+
 
 
 

@@ -23,6 +23,8 @@ class Player(object):
         self.folded = False
         self.all_in = False
         self.totalBet = 0
+        self.agent = RandomAgent
+        self.startingChips = 0
 
 def get_hand_status(cards):
     values = sorted(rank_values[card.number] for card in cards)
@@ -77,6 +79,8 @@ class PokerGame(object):
         self.pot = 0
         self.minRaise = bigBlind
 
+#Functionality Methods
+
     def newHand(self):
         self.pot = 0
         self.river.clear()
@@ -88,7 +92,14 @@ class PokerGame(object):
             p.all_in = False
             p.status = ()
             p.totalBet = 0
+            p.startingChips = p.chipcount
         self.RotateSeats()
+
+    def ResetStacks(self):
+            for p in self.players:
+                p.chipcount = self.startingChips
+
+#Basic Game Mehods
 
     def DealFirstCards(self):
         for i in range(2):
@@ -96,20 +107,7 @@ class PokerGame(object):
                 current_card = random.choice(self.deck)
                 p.hand.append(current_card)
                 self.deck.remove(current_card)
-
-    def BotDecision(self, player, call_amount, current_bet):
-
-        if call_amount == 0:
-            actions = ["stay", "raise"]
-
-        else:
-            actions = ["fold", "call", "raise"]
-
-        if player.chipcount < call_amount + self.bigBlind:
-            actions.remove("raise")
-
-        return random.choice(actions)
-
+    
     def PostBlinds(self):
         """players[0] is the dealer, [1] small blind, [2] big blind (heads-up: dealer is SB)."""
         n = len(self.players)
@@ -128,7 +126,7 @@ class PokerGame(object):
         return self.players[start:] + self.players[:start]
 
     def BettingRound(self, preflop=False):
-        min_raise = self.bigBlind
+        self.minRaise = self.bigBlind
         # preflop the blinds are already in, so the bet to match is the highest blind
         current_bet = max(p.bet_this_round for p in self.players)
 
@@ -142,21 +140,23 @@ class PokerGame(object):
             player = pending.pop(0)
 
             call_amount = current_bet - player.bet_this_round
+            legal = self.LegalActions(player, current_bet)
+            action = self.GetAction(player, legal, current_bet)
+            if action not in legal:
+                raise ValueError("Not a legal Action")
 
-            action = self.BotDecision(player, call_amount, current_bet)
-
-            if action == "fold":
+            if action == 0:
                 player.folded = True
 
-            elif action == "stay":
-                if call_amount != 0:
-                    raise ValueError("Cannot stay when facing a bet")
-
-            elif action == "call":
+            elif action == 1:
                 self.putChips(player, min(call_amount, player.chipcount))
 
-            elif action == "raise":
-                self.putChips(player, call_amount + min_raise)
+            elif action in (2,3,4):
+                target = self.RaiseTarget(player, current_bet, action)
+                raiseSize = target - current_bet
+                self.putChips(player, target - player.bet_this_round)
+                if raiseSize >= self.minRaise:
+                    self.minRaise = raiseSize
                 current_bet = player.bet_this_round
 
                 # Everyone else still in must respond, in seat order after the raiser
@@ -256,6 +256,8 @@ class PokerGame(object):
         if player.chipcount == 0:
             player.all_in = True
 
+#Information Gathering Functions
+
     def LegalActions(self, player, currentBet):
         legal = [CHECK_CALL]
         toCall = currentBet - player.bet_this_round
@@ -277,12 +279,33 @@ class PokerGame(object):
             raise ValueError(f'RaiseTarget called with non-raise action {action}')
         return totalBet
 
+    def GetAction(self, player, legal, currentBet):
+            obs = self.Observe(player, currentBet)
+            return player.agent.Act(obs, legal)
 
-
+    def Observe(self, player, currentBet):
+        obs = np.zeros(OBS_DIM, dtype=np.float32)
+        for i in player.hand:
+            obs[cardIndex(i)] = 1
+        for i in self.river:
+            obs[cardIndex(i)+52] = 1
+        obs[104] = player.chipcount / self.startingChips
+        obs[105] = self.pot / self.startingChips
+        obs[106] = (currentBet - player.bet_this_round)/self.startingChips
+        obs[STREET_INDEX[len(self.river)]] = 1
+        notFolded = [
+                    p for p in self.players
+                    if not p.folded
+                ]
+        obs[111] = len(notFolded)/len(self.players)
+        obs[112] = self.players.index(player)/len(self.players)
+        return obs
 
 #Functions the execute the game
 
-    def playHand(self):
+    def playHand(self, resetStacks=False):
+        if resetStacks == True:
+            self.ResetStacks()
         self.newHand()
         self.PostBlinds()
         self.DealFirstCards()
@@ -294,6 +317,8 @@ class PokerGame(object):
         self.DealRiver(1)
         self.BettingRound()
         self.showdown()
+        for p in self.players:
+            p.agent.HandFinished((p.chipcount - p.startingChips)/self.bigBlind)
 
     def playGame(self):
         """Play hands until one player has all the chips."""
@@ -301,29 +326,31 @@ class PokerGame(object):
             self.playHand()
             self.CheckPlayerBust()
 
-"""
-if __name__ == "__main__":
-    game = PokerGame(playerNum=5)
-    game.playGame()
-    for p in game.players:
-        print(p.name, p.chipcount)
-"""
+#Work in Progress on the Agent. Will probably move this to a seperate file if possible
+
+class RandomAgent(object):
+    def Act(obs, legal):
+        act = random.choice(legal)
+        return act
 
 
-"""
-if __name__ == "__main__":
-    game = PokerGame(playerNum=5)
-    wins = {p.name: 0 for p in game.players}
-    ties = {p.name: 0 for p in game.players}
-    for i in range(10000):
-        game.playHand()
-        winners = game.CheckWinners()
-        for w in winners:
-            if len(winners) == 1:
-                wins[w.name] += 1
-            else:
-                ties[w.name] += 1
+    def HandFinished(reward):
+        pass
 
-    print("Outright wins:", wins)
-    print("Split pots:   ", ties)
-"""
+def cardIndex(card):
+    suits = symbols.index(card.symbol)
+    rank = numbers.index(card.number)
+    return suits * 13 + rank
+
+
+OBS_DIM = 113
+STREET_INDEX = {0:107, 3:108, 4:109, 5:110}
+game = PokerGame(playerNum=3)
+game.newHand()
+game.PostBlinds()
+game.DealFirstCards()
+game.DealRiver(5)
+obs = game.Observe(game.players[1], 100)
+print(obs)
+print(STREET_INDEX[0])
+

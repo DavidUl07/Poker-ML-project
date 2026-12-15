@@ -329,12 +329,12 @@ class PokerGame(object):
 #Work in Progress on the Agent. Will probably move this to a seperate file if possible
 
 class RandomAgent(object):
-    def Act(obs, legal):
+    def Act(self, obs, legal):
         act = random.choice(legal)
         return act
 
 
-    def HandFinished(reward):
+    def HandFinished(self, reward):
         pass
 
 def cardIndex(card):
@@ -345,12 +345,3 @@ def cardIndex(card):
 
 OBS_DIM = 113
 STREET_INDEX = {0:107, 3:108, 4:109, 5:110}
-game = PokerGame(playerNum=3)
-game.newHand()
-game.PostBlinds()
-game.DealFirstCards()
-game.DealRiver(5)
-obs = game.Observe(game.players[1], 100)
-print(obs)
-print(STREET_INDEX[0])
-

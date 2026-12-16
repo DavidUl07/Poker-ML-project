@@ -1,41 +1,49 @@
 """
-PokerViewerV3.py - watch your UNMODIFIED PokerV3.py being played.
+PokerViewer.py - watch your poker agents play. Works with the agent-based PokerV3.py.
 
-Keep Cards.py, PokerV3.py and this file in one folder, then run:
-    python PokerViewerV3.py              (or: python PokerViewerV3.py path/to/PokerV3.py)
+Keep Cards.py, PokerV3.py, Agents.py (and your *.pt files) in one folder with this file:
+    python PokerViewer.py                    (or: python PokerViewer.py path/to/PokerV3.py)
 
-How it works: the viewer imports your file, creates a PokerGame, and wraps some
-of that game's methods (on the instance only, your file is never edited). The
-game runs in a background thread and pauses after each wrapped method so the
-window can draw the state it reads from the game object (players, river, pot).
+On start you get a setup screen: choose the number of players, give every seat an agent
+(Random, or any *.pt checkpoint saved from PGAgent.net.state_dict()), and pick the game mode.
+
+Nothing in your project is modified. The viewer creates a PokerGame, assigns the agents
+to its players, and wraps some of the game's methods (on the instance only) so the game
+can pause after each step while the window draws it.
 
 Methods it hooks (by name):
-  newHand  PostBlinds  DealFirstCards  DealRiver  BotDecision  putChips
-  BettingRound  ReturnUncalledBet  pay_winners  CheckPlayerBust  playGame
-Attributes it reads: players, river, pot, and per player: name, chipcount, hand,
-status, folded, all_in, totalBet. If you rename one, adjust it in Runner below.
-
-Game settings for the viewer go in GAME_ARGS just below.
+  newHand  PostBlinds  DealFirstCards  DealRiver  GetAction  putChips  BettingRound
+  ReturnUncalledBet  pay_winners  CheckPlayerBust  playHand
+Actions it understands (as in PokerV3.py):
+  0 = fold, 1 = check/call, 2 = raise 1/2 pot, 3 = raise pot, 4 = all in
+Attributes it reads: players, river, pot, bigBlind and per player: name, chipcount, hand,
+status, folded, all_in, totalBet, bet_this_round, startingChips.
+If you rename one of these, adjust it in the Runner class below.
 """
+import glob
 import importlib.util
 import inspect
 import math
 import os
 import queue
+import re
 import sys
 import threading
 import traceback
 import tkinter as tk
 import tkinter.font as tkfont
-
-GAME_ARGS = dict(playerNum=5)      # e.g. dict(playerNum=6, startingChips=5000, bigBlind=200)
+from tkinter import filedialog
 
 HAND_NAMES = {1: "Royal Flush", 2: "Straight Flush", 3: "Four of a Kind", 4: "Full House",
               5: "Flush", 6: "Straight", 7: "Three of a Kind", 8: "Two Pair",
               9: "Pair", 10: "High Card"}
 STREETS = {0: "Pre-flop", 3: "Flop", 4: "Turn", 5: "River"}
+MAX_PLAYERS = 8
 
 
+# ----------------------------------------------------------------------------
+# Loading your project
+# ----------------------------------------------------------------------------
 def load_engine(path):
     path = os.path.abspath(path)
     folder = os.path.dirname(path)
@@ -47,6 +55,16 @@ def load_engine(path):
     return module
 
 
+def try_import_agents():
+    """Agents.py needs PyTorch. If that is missing the viewer still works with Random agents."""
+    try:
+        import Agents
+        import torch
+        return Agents, torch, None
+    except Exception as e:      # noqa: BLE001
+        return None, None, e
+
+
 def hand_name(player):
     status = getattr(player, "status", None)
     if status:
@@ -54,14 +72,24 @@ def hand_name(player):
     return ""
 
 
+# ----------------------------------------------------------------------------
+# Game runner: plays the game in a thread and pauses after each step
+# ----------------------------------------------------------------------------
 class StopGame(BaseException):
-    """Raised inside the game thread to abandon a game (New game button)."""
+    """Raised inside the game thread to abandon a game."""
 
 
 class Runner:
-    def __init__(self, engine, game_args):
-        self.game = engine.PokerGame(**game_args)
+    def __init__(self, engine, cfg, agents, tags):
+        self.cfg = cfg
+        self.game = engine.PokerGame(playerNum=cfg["n"], startingChips=cfg["chips"],
+                                     smallBlind=cfg["sb"], bigBlind=cfg["bb"])
         self.seats = list(self.game.players)     # fixed screen positions
+        for p, agent in zip(self.seats, agents):
+            p.agent = agent
+        self.tags = {p.name: t for p, t in zip(self.seats, tags)}   # name -> (text, is_bot)
+        self.profit = {p.name: 0 for p in self.seats}               # chips won/lost, all hands
+        self.hands_done = 0
         self.q = queue.Queue()
         self.go = threading.Semaphore(0)
         self.thread = threading.Thread(target=self._run, daemon=True)
@@ -90,7 +118,11 @@ class Runner:
 
     def _run(self):
         try:
-            self.game.playGame()
+            if self.cfg["reset"]:
+                while True:
+                    self.game.playHand(resetStacks=True)
+            else:
+                self.game.playGame()
             self.q.put(("done", None))
         except StopGame:
             pass
@@ -126,22 +158,25 @@ class Runner:
         return [p for p in self.game.players if not p.folded]
 
     def flush(self, amount=None):
-        """Report the last bot action (called once Poker has applied it)."""
+        """Report the last agent action (called once the game has applied it)."""
         if not self.pending:
             return
         player, action, call_amount = self.pending
         self.pending = None
-        if action == "fold":
+        if action == 0:
             text = "Fold"
-        elif action == "stay":
-            text = "Check"
-        elif action == "call":
-            text = f"Call {amount if amount is not None else call_amount}"
-        elif action == "raise":
-            text = f"Raise to {player.bet_this_round}"
+        elif action == 1:
+            amt = amount if amount is not None else max(call_amount, 0)
+            text = "Check" if amt == 0 else f"Call {amt}"
+        elif action == 2:
+            text = f"Raise \u00bd pot to {player.bet_this_round}"
+        elif action == 3:
+            text = f"Raise pot to {player.bet_this_round}"
+        elif action == 4:
+            text = f"All in {player.bet_this_round}"
         else:
-            text = str(action)
-        if action in ("call", "raise") and player.all_in:
+            text = f"Action {action}"
+        if action in (1, 2, 3) and player.all_in:
             text += " (all in)"
         self.last[player.name] = text
         self.emit(f"{player.name}: {text}", acting=player.name)
@@ -149,7 +184,7 @@ class Runner:
     def install_hooks(self):
         g = self.game
 
-        def after_new_hand(_r):
+        def after_new_hand(_r, *rest):
             self.hand += 1
             self.phase = "Pre-flop"
             self.shown = 0
@@ -171,14 +206,15 @@ class Runner:
                 self.shown = len(g.river)
                 self.emit(f"{self.phase}: board card(s) dealt")
 
-        def before_decision(*_a):
+        def before_action(*_a):
             self.flush()
 
-        def after_decision(action, player, call_amount, *rest):
-            self.pending = (player, action, call_amount)
+        def after_action(action, player, legal, current_bet):
+            self.pending = (player, action, current_bet - player.bet_this_round)
 
         def after_chips(_r, player, amount):
-            if self.pending and self.pending[0] is player and self.pending[1] in ("call", "raise"):
+            # check / call / raise / all-in all end up in putChips; a fold does not
+            if self.pending and self.pending[0] is player and self.pending[1] != 0:
                 self.flush(amount)
 
         def after_round(_r, *rest):
@@ -225,21 +261,26 @@ class Runner:
                 self.phase = "Showdown"
                 self.emit("Busted: " + ", ".join(sorted(gone)))
 
+        def after_play_hand(_r, *rest):
+            for p in g.players:
+                self.profit[p.name] = self.profit.get(p.name, 0) + (p.chipcount - p.startingChips)
+            self.hands_done += 1
+
         self.hook("newHand", after=after_new_hand)
         self.hook("PostBlinds", after=after_blinds)
         self.hook("DealFirstCards", after=after_first_cards)
         self.hook("DealRiver", after=after_river)
-        self.hook("BotDecision", before=before_decision, after=after_decision)
+        self.hook("GetAction", before=before_action, after=after_action)
         self.hook("putChips", after=after_chips)
         self.hook("BettingRound", after=after_round)
         self.hook("ReturnUncalledBet", before=before_uncalled, after=after_uncalled)
         self.hook("pay_winners", after=after_pay)
         self.hook("CheckPlayerBust", before=before_bust, after=after_bust)
+        self.hook("playHand", after=after_play_hand)
 
 
 # ----------------------------------------------------------------------------
-# GUI# ----------------------------------------------------------------------------
-# GUI
+# Look & feel
 # ----------------------------------------------------------------------------
 C = dict(bg="#0d1117", panel="#161b22", panel2="#1c2430", border="#2d333b",
          text="#e6edf3", muted="#8b949e", accent="#2ea043", accent_hi="#3fb950",
@@ -265,22 +306,27 @@ def mix(c1, c2, t):
     return "#%02x%02x%02x" % tuple(int(a[i] + (b[i] - a[i]) * t) for i in range(3))
 
 
-def nice_name(name):
-    return "Player " + name[6:] if name.lower().startswith("player") else name
+def nice_name(text):
+    """'player3' -> 'Player 3' anywhere in a name or message."""
+    return re.sub(r"\bplayer(\d+)", r"Player \1", text)
 
 
 class Btn(tk.Label):
     """Flat button with hover effect."""
 
     def __init__(self, parent, text, command, primary=False, width=None):
-        self.base = C["accent"] if primary else "#21262d"
-        self.hover = C["accent_hi"] if primary else "#30363d"
-        super().__init__(parent, text=text, bg=self.base, fg="white" if primary else C["text"],
-                         padx=16, pady=7, cursor="hand2", font=(FAMILY, 10, "bold"), width=width)
+        super().__init__(parent, text=text, padx=16, pady=7, cursor="hand2",
+                         font=(FAMILY, 10, "bold"), width=width)
         self.command = command
+        self.restyle(primary)
         self.bind("<Enter>", lambda e: self.config(bg=self.hover))
         self.bind("<Leave>", lambda e: self.config(bg=self.base))
         self.bind("<ButtonRelease-1>", lambda e: self.command())
+
+    def restyle(self, primary):
+        self.base = C["accent"] if primary else "#21262d"
+        self.hover = C["accent_hi"] if primary else "#30363d"
+        self.config(bg=self.base, fg="white" if primary else C["text"])
 
 
 class SpeedSlider(tk.Canvas):
@@ -313,27 +359,258 @@ class SpeedSlider(tk.Canvas):
         self.create_oval(x - 8, 5, x + 8, 21, fill="#e6edf3", outline="#0d1117", width=2)
 
 
-class PokerApp:
-    def __init__(self, root, engine):
+# ----------------------------------------------------------------------------
+# App: switches between setup screen and game view
+# ----------------------------------------------------------------------------
+class App:
+    def __init__(self, root, engine, engine_path):
         global FAMILY
         self.root = root
         self.engine = engine
+        self.folder = os.path.dirname(os.path.abspath(engine_path))
+        self.agents_mod, self.torch, self.agents_err = try_import_agents()
+        self._nets = {}
         FAMILY = pick_family(root)
         root.title("Poker Viewer")
         root.configure(bg=C["bg"])
-        root.geometry("1280x780")
-        root.minsize(1020, 640)
+        root.geometry("1280x800")
+        root.minsize(1020, 700)
+        self.view = None
+        self.last_setup = None
+        self.show_setup()
+
+    # -- agents -----------------------------------------------------------------
+    def checkpoint_files(self):
+        if self.agents_mod is None:
+            return []
+        return sorted(glob.glob(os.path.join(self.folder, "*.pt")))
+
+    def load_net(self, path):
+        if path not in self._nets:
+            torch = self.torch
+            sd = torch.load(path, map_location="cpu")
+            if isinstance(sd, torch.nn.Module):
+                net = sd
+            else:
+                hidden = sd["body.0.weight"].shape[0]
+                net = self.agents_mod.PolicyNet(self.engine.OBS_DIM, self.engine.N_ACTIONS, hidden=hidden)
+                net.load_state_dict(sd)
+            net.eval()
+            self._nets[path] = net
+        return self._nets[path]
+
+    def make_agent(self, path):
+        if path is None:
+            return self.engine.RandomAgent()
+        return self.agents_mod.FrozenAgent(self.load_net(path))
+
+    # -- screens ----------------------------------------------------------------
+    def clear(self):
+        if self.view is not None:
+            if hasattr(self.view, "close"):
+                self.view.close()
+            self.view.destroy()
+            self.view = None
+
+    def show_setup(self):
+        self.clear()
+        self.view = SetupView(self.root, self)
+
+    def start_game(self, cfg, agents, tags):
+        self.clear()
+        self.view = GameView(self.root, self.engine, cfg, agents, tags, self.show_setup)
+
+
+# ----------------------------------------------------------------------------
+# Setup screen
+# ----------------------------------------------------------------------------
+class SetupView(tk.Frame):
+    def __init__(self, root, app):
+        super().__init__(root, bg=C["bg"])
+        self.pack(fill="both", expand=True)
+        self.app = app
+        saved = app.last_setup or {}
+
+        # choices: (label, path or None)
+        self.choices = [("Random", None)]
+        for path in app.checkpoint_files():
+            self.add_choice(path)
+        for path in saved.get("extra", []):
+            self.add_choice(path)
+        self.extra = list(saved.get("extra", []))
+
+        self.n = saved.get("n", 2)
+        self.reset = saved.get("reset", True)
+        default_bot = next((c[0] for c in self.choices if c[1] and os.path.basename(c[1]) == "bot.pt"),
+                           self.choices[1][0] if len(self.choices) > 1 else "Random")
+        self.vars = [tk.StringVar(value=saved["seats"][i] if i < len(saved.get("seats", [])) else
+                                  (default_bot if i == 0 else "Random")) for i in range(MAX_PLAYERS)]
+
+        card = tk.Frame(self, bg=C["panel"], padx=36, pady=28, highlightthickness=1,
+                        highlightbackground=C["border"])
+        card.place(relx=0.5, rely=0.5, anchor="center")
+
+        tk.Label(card, text="Table setup", bg=C["panel"], fg=C["text"],
+                 font=(FAMILY, 22, "bold")).pack(anchor="w")
+        tk.Label(card, text="Choose who sits at the table, then press Start.", bg=C["panel"],
+                 fg=C["muted"], font=(FAMILY, 11)).pack(anchor="w", pady=(2, 18))
+
+        if app.agents_mod is None:
+            tk.Label(card, text=f"Bots unavailable \u2013 could not import Agents.py / PyTorch:\n{app.agents_err}",
+                     bg=C["panel"], fg=C["red"], font=(FAMILY, 10), justify="left").pack(anchor="w", pady=(0, 12))
+
+        # number of players
+        self.section(card, "PLAYERS")
+        row = tk.Frame(card, bg=C["panel"])
+        row.pack(anchor="w", pady=(4, 16))
+        Btn(row, "\u2212", lambda: self.set_n(self.n - 1)).pack(side="left")
+        self.n_label = tk.Label(row, text=str(self.n), bg=C["panel"], fg=C["text"],
+                                font=(FAMILY, 18, "bold"), width=3)
+        self.n_label.pack(side="left")
+        Btn(row, "+", lambda: self.set_n(self.n + 1)).pack(side="left")
+
+        # seats
+        self.section(card, "SEATS")
+        self.seat_frame = tk.Frame(card, bg=C["panel"])
+        self.seat_frame.pack(anchor="w", pady=(4, 6))
+        if app.agents_mod is not None:
+            Btn(card, "Load .pt checkpoint\u2026", self.load_file).pack(anchor="w", pady=(4, 16))
+        else:
+            tk.Frame(card, bg=C["panel"], height=12).pack()
+
+        # game settings
+        self.section(card, "GAME MODE")
+        mrow = tk.Frame(card, bg=C["panel"])
+        mrow.pack(anchor="w", pady=(4, 4))
+        self.btn_reset = Btn(mrow, "Single hands (stacks reset each hand)", lambda: self.set_mode(True))
+        self.btn_reset.pack(side="left")
+        self.btn_full = Btn(mrow, "Full game (play until one player has all chips)", lambda: self.set_mode(False))
+        self.btn_full.pack(side="left", padx=(8, 0))
+        self.set_mode(self.reset)
+
+        frow = tk.Frame(card, bg=C["panel"])
+        frow.pack(anchor="w", pady=(14, 0))
+        self.chips = self.field(frow, "Starting chips", saved.get("chips", 10000))
+        self.sb = self.field(frow, "Small blind", saved.get("sb", 50))
+        self.bb = self.field(frow, "Big blind", saved.get("bb", 100))
+
+        self.err = tk.Label(card, text="", bg=C["panel"], fg=C["red"], font=(FAMILY, 10),
+                            justify="left", wraplength=620)
+        self.err.pack(anchor="w", pady=(12, 0))
+        Btn(card, "Start game  \u25b6", self.start, primary=True).pack(anchor="e", pady=(10, 0))
+
+        self.rebuild_seats()
+
+    # -- helpers ----------------------------------------------------------------
+    def add_choice(self, path):
+        label = f"Bot \u00b7 {os.path.basename(path)}"
+        if all(c[1] != path for c in self.choices):
+            self.choices.append((label, path))
+
+    def section(self, parent, text):
+        tk.Label(parent, text=text, bg=C["panel"], fg=C["muted"],
+                 font=(FAMILY, 9, "bold")).pack(anchor="w")
+
+    def field(self, parent, label, default):
+        box = tk.Frame(parent, bg=C["panel"])
+        box.pack(side="left", padx=(0, 18))
+        tk.Label(box, text=label, bg=C["panel"], fg=C["muted"], font=(FAMILY, 9)).pack(anchor="w")
+        var = tk.StringVar(value=str(default))
+        tk.Entry(box, textvariable=var, width=9, bg=C["bg"], fg=C["text"], insertbackground=C["text"],
+                 relief="flat", highlightthickness=1, highlightbackground=C["border"],
+                 highlightcolor=C["accent_hi"], font=(FAMILY, 12), justify="center").pack(ipady=5, pady=(2, 0))
+        return var
+
+    def set_n(self, n):
+        self.n = max(2, min(MAX_PLAYERS, n))
+        self.n_label.config(text=str(self.n))
+        self.rebuild_seats()
+
+    def set_mode(self, reset):
+        self.reset = reset
+        self.btn_reset.restyle(reset)
+        self.btn_full.restyle(not reset)
+
+    def rebuild_seats(self):
+        for w in self.seat_frame.winfo_children():
+            w.destroy()
+        labels = [c[0] for c in self.choices]
+        for i in range(self.n):
+            cell = tk.Frame(self.seat_frame, bg=C["panel"])
+            cell.grid(row=i // 2, column=i % 2, sticky="w", padx=(0, 24), pady=3)
+            dot = tk.Canvas(cell, width=18, height=18, bg=C["panel"], highlightthickness=0)
+            dot.create_oval(2, 2, 16, 16, fill=AVATAR[i % len(AVATAR)], outline="")
+            dot.pack(side="left")
+            tk.Label(cell, text=f"Player {i + 1}", bg=C["panel"], fg=C["text"], width=8, anchor="w",
+                     font=(FAMILY, 11, "bold")).pack(side="left", padx=(6, 6))
+            om = tk.OptionMenu(cell, self.vars[i], *labels)
+            om.config(bg="#21262d", fg=C["text"], activebackground="#30363d", activeforeground=C["text"],
+                      relief="flat", bd=0, highlightthickness=0, width=18, anchor="w",
+                      font=(FAMILY, 10), padx=8, pady=5)
+            om["menu"].config(bg="#21262d", fg=C["text"], activebackground=C["accent"],
+                              activeforeground="white", bd=0, relief="flat", font=(FAMILY, 10))
+            om.pack(side="left")
+
+    def load_file(self):
+        path = filedialog.askopenfilename(title="Choose a checkpoint", initialdir=self.app.folder,
+                                          filetypes=[("PyTorch checkpoint", "*.pt *.pth"), ("All files", "*.*")])
+        if not path:
+            return
+        self.add_choice(path)
+        if path not in self.extra:
+            self.extra.append(path)
+        label = next(c[0] for c in self.choices if c[1] == path)
+        for v in self.vars[:self.n]:
+            if v.get() == "Random":
+                v.set(label)
+                break
+        self.rebuild_seats()
+
+    # -- start ------------------------------------------------------------------
+    def start(self):
+        try:
+            chips, sb, bb = int(self.chips.get()), int(self.sb.get()), int(self.bb.get())
+        except ValueError:
+            self.err.config(text="Chips and blinds must be whole numbers.")
+            return
+        if not (0 < sb <= bb) or chips < 2 * bb:
+            self.err.config(text="Use 0 < small blind \u2264 big blind, and at least 2 big blinds of chips.")
+            return
+        lookup = {c[0]: c[1] for c in self.choices}
+        agents, tags = [], []
+        try:
+            for i in range(self.n):
+                label = self.vars[i].get()
+                path = lookup[label]
+                agents.append(self.app.make_agent(path))
+                tags.append(("Random", False) if path is None else (os.path.splitext(os.path.basename(path))[0], True))
+        except Exception as e:      # noqa: BLE001
+            self.err.config(text=f"Could not load checkpoint:\n{e}")
+            return
+        self.app.last_setup = dict(n=self.n, reset=self.reset, chips=chips, sb=sb, bb=bb,
+                                   seats=[v.get() for v in self.vars], extra=self.extra)
+        cfg = dict(n=self.n, reset=self.reset, chips=chips, sb=sb, bb=bb)
+        self.app.start_game(cfg, agents, tags)
+
+
+# ----------------------------------------------------------------------------
+# Game view
+# ----------------------------------------------------------------------------
+class GameView(tk.Frame):
+    def __init__(self, root, engine, cfg, agents, tags, on_setup):
+        super().__init__(root, bg=C["bg"])
+        self.pack(fill="both", expand=True)
+        self.root = root
+        self.engine, self.cfg, self.agents, self.tags = engine, cfg, agents, tags
+        self.on_setup = on_setup
         self.s = 1.0
 
-        main = tk.Frame(root, bg=C["bg"])
-        main.pack(fill="both", expand=True)
-
         # right sidebar
-        side = tk.Frame(main, bg=C["panel"], width=320)
+        side = tk.Frame(self, bg=C["panel"], width=320)
         side.pack(side="right", fill="y")
         side.pack_propagate(False)
-        tk.Label(side, text="STANDINGS", bg=C["panel"], fg=C["muted"],
-                 font=(FAMILY, 9, "bold")).pack(anchor="w", padx=18, pady=(18, 4))
+        self.stand_title = tk.Label(side, text="", bg=C["panel"], fg=C["muted"], font=(FAMILY, 9, "bold"))
+        self.stand_title.pack(anchor="w", padx=18, pady=(18, 4))
         self.stand = tk.Canvas(side, width=284, height=150, bg=C["panel"], highlightthickness=0)
         self.stand.pack(padx=18)
         tk.Frame(side, bg=C["border"], height=1).pack(fill="x", padx=18, pady=(10, 12))
@@ -354,7 +631,7 @@ class PokerApp:
         self.log.tag_configure("muted", foreground=C["muted"])
 
         # left: table + controls
-        left = tk.Frame(main, bg=C["bg"])
+        left = tk.Frame(self, bg=C["bg"])
         left.pack(side="left", fill="both", expand=True)
         self.canvas = tk.Canvas(left, bg=C["bg"], highlightthickness=0)
         self.canvas.pack(fill="both", expand=True)
@@ -365,7 +642,8 @@ class PokerApp:
         self.play_btn = Btn(bar, "\u275a\u275a  Pause", self.toggle_play, primary=True, width=9)
         self.play_btn.pack(side="left")
         Btn(bar, "Step \u25b8", self.step_once).pack(side="left", padx=(8, 0))
-        Btn(bar, "New game", self.new_game).pack(side="left", padx=(8, 0))
+        Btn(bar, "Restart", self.new_game).pack(side="left", padx=(8, 0))
+        Btn(bar, "\u25c2 Setup", self.on_setup).pack(side="left", padx=(8, 0))
         self.toggle_btn = Btn(bar, "", self.toggle_cards)
         self.toggle_btn.pack(side="right")
         self.speed = SpeedSlider(bar)
@@ -378,6 +656,13 @@ class PokerApp:
         self.after_id = None
         self.runner = None
         self.new_game()
+
+    def close(self):
+        if self.after_id:
+            self.root.after_cancel(self.after_id)
+            self.after_id = None
+        if self.runner:
+            self.runner.stop()
 
     # -- control ----------------------------------------------------------------
     def update_toggle(self):
@@ -396,7 +681,7 @@ class PokerApp:
             self.runner.stop()
             if self.runner.started:
                 self.runner.thread.join(timeout=1)
-        self.runner = Runner(self.engine, GAME_ARGS)
+        self.runner = Runner(self.engine, self.cfg, self.agents, self.tags)
         self.finished = False
         self.event = None
         self.log.configure(state="normal")
@@ -453,7 +738,7 @@ class PokerApp:
                           "winners": [who], "slow": False}
         else:
             self.finished = True
-            self.event = {"message": "PokerV3.py raised an error", "phase": "Error",
+            self.event = {"message": "The game raised an error (see log)", "phase": "Error",
                           "hand": r.hand, "acting": None, "reveal": False,
                           "winners": [], "slow": False}
             self.log_line(data, "bust")
@@ -480,13 +765,13 @@ class PokerApp:
             tag = "street"
         elif ": fold" in low:
             tag = "fold"
-        elif ": raise" in low:
+        elif ": raise" in low or ": all in" in low:
             tag = "raise"
         elif low.startswith("blinds") or low.startswith("cards dealt") or ": check" in low:
             tag = "muted"
         else:
             tag = None
-        self.log_line(nice_name(m) if m.lower().startswith("player") else m, tag)
+        self.log_line(nice_name(m), tag)
 
     # -- drawing helpers --------------------------------------------------------
     def fp(self, px, weight="normal"):
@@ -548,8 +833,8 @@ class PokerApp:
                 self.rrect(x, y, x + bw_, y + bh_, 8 * s, fill=mix("#0a3326", "#1b6a50", 0.55),
                            outline="#2a8a68", dash=(3, 3))
 
-        tid = c.create_text(cx, ch - 30 * s, text=nice_name(ev["message"]) if ev["message"].lower().startswith("player")
-                            else ev["message"], fill="#ffe9a8", font=self.fp(14, "bold"),
+        msg = nice_name(ev["message"])
+        tid = c.create_text(cx, ch - 30 * s, text=msg, fill="#ffe9a8", font=self.fp(14, "bold"),
                             width=int(520 * s), justify="center")
         bb = c.bbox(tid)
         rid = self.rrect(bb[0] - 14 * s, bb[1] - 6 * s, bb[2] + 14 * s, bb[3] + 6 * s, 14 * s,
@@ -572,7 +857,7 @@ class PokerApp:
         for idx, p in enumerate(r.seats):
             ang = math.pi / 2 + idx * 2 * math.pi / n
             sx, sy = cx + (tw / 2) * math.cos(ang), cy + (th / 2) * math.sin(ang)
-            if p in g.players and p.totalBet and ev["phase"] != "Showdown":
+            if p in g.players and p.totalBet and ev["phase"] not in ("Showdown", "Game over"):
                 self.draw_bet(*self.chip_pos(sx, sy, cx, cy), p.totalBet)
             self.draw_seat(sx, sy, p, ev, roles.get(p.name, []), idx)
 
@@ -612,7 +897,7 @@ class PokerApp:
         low = text.lower()
         if not text:
             return "", None, None
-        if "all in" in low:
+        if low.startswith("all in") or "(all in)" in low:
             return text, "#4a1512", C["red"]
         if low.startswith("check"):
             return text, "#13294b", C["blue"]
@@ -647,11 +932,15 @@ class PokerApp:
         digits = "".join(ch for ch in p.name if ch.isdigit()) or p.name[:1].upper()
         c.create_text(ax, ay, text=digits, fill="#0d1117", font=self.fp(16, "bold"))
 
-        # name + chips
+        # name + chips + agent tag
         c.create_text(x0 + 54 * s, y0 + 29 * s, anchor="w", text=nice_name(p.name),
                       fill=C["muted"] if dim else C["text"], font=self.fp(14, "bold"))
         c.create_text(x0 + 54 * s, y0 + 50 * s, anchor="w", text=f"{p.chipcount:,}",
                       fill="#6e7681" if dim else C["gold"], font=self.fp(15, "bold"))
+        tag_text, is_bot = self.runner.tags.get(p.name, ("", False))
+        c.create_text(x0 + bw - 12 * s, y0 + 50 * s, anchor="e", text=tag_text[:10].upper(),
+                      fill="#6e7681" if dim else (C["blue"] if is_bot else C["muted"]),
+                      font=self.fp(10, "bold"))
 
         # role tags (top right)
         rx = x0 + bw - 10 * s
@@ -702,6 +991,32 @@ class PokerApp:
         if not r:
             return
         g = r.game
+        if self.cfg["reset"]:
+            hands = max(r.hands_done, 1)
+            bb = g.bigBlind
+            self.stand_title.config(text=f"RESULTS \u00b7 BB / 100 HANDS \u00b7 {r.hands_done} PLAYED")
+            vals = {p.name: 100 * r.profit.get(p.name, 0) / bb / hands for p in r.seats}
+            scale = max(5.0, max(abs(v) for v in vals.values()))
+            rows = sorted(enumerate(r.seats), key=lambda t: -vals[t[1].name])
+            for row, (idx, p) in enumerate(rows):
+                y = 16 + row * 30
+                col = AVATAR[idx % len(AVATAR)]
+                v = vals[p.name]
+                sc.create_oval(2, y - 8, 18, y + 8, fill=col, outline="")
+                sc.create_text(78, y, anchor="e", text=nice_name(p.name), fill=C["text"], font=(FAMILY, 10, "bold"))
+                sc.create_rectangle(88, y - 4, 212, y + 4, fill="#21262d", outline="")
+                half = 62 * abs(v) / scale
+                if half > 0.5:
+                    if v >= 0:
+                        sc.create_rectangle(150, y - 4, 150 + half, y + 4, fill=C["accent_hi"], outline="")
+                    else:
+                        sc.create_rectangle(150 - half, y - 4, 150, y + 4, fill=C["red"], outline="")
+                sc.create_line(150, y - 7, 150, y + 7, fill="#6e7681")
+                sc.create_text(284, y, anchor="e", text=f"{v:+.1f}",
+                               fill=C["accent_hi"] if v >= 0 else C["red"], font=(FAMILY, 10, "bold"))
+            return
+
+        self.stand_title.config(text="STANDINGS")
         total = max(sum(p.chipcount for p in r.seats) + g.pot, 1)
         rows = sorted(enumerate(r.seats), key=lambda t: -t[1].chipcount)
         for row, (idx, p) in enumerate(rows):
@@ -724,5 +1039,5 @@ if __name__ == "__main__":
     path = sys.argv[1] if len(sys.argv) > 1 else os.path.join(here, "PokerV3.py")
     engine = load_engine(path)
     root = tk.Tk()
-    PokerApp(root, engine)
+    App(root, engine, path)
     root.mainloop()

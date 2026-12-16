@@ -1,3 +1,3 @@
-This project is still in development Cards.py holds information on playing cards that I have used for other projects in the past. 
-Poker.py holds the main Poker Engine, it is the part I have the most work to do on currently. It was built mainly by handcoding with Stackoverflow and a bit of AI generated code in some functions.
-Pokerviwer.py is a fully AI generated programm that uses TkInter to run a visual representation of a game running on Poker.py.
+In this project I trained a neural network to play poker through reinforcement learning.
+In order to run this programm download at least PokerV3.py, Agents.py, Cards.py and PokerViewer. Then run PokerViewer in an IDE.
+Pokerviwer.py is a fully AI generated programm that runs an instance of a poker game from the PokerV3.py file.

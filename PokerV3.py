@@ -1,7 +1,3 @@
-"""
-I'll try to turn my "working" poker engine into one that is functional and not only just working
-"""
-
 from Cards import *
 import random
 from collections import Counter
